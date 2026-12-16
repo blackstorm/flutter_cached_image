@@ -1,5 +1,6 @@
 /// Flutter library to load and cache network images.
 /// Can also be used with placeholder and error widgets.
+library;
 
 export 'package:cached_image_platform_interface/cached_image_platform_interface.dart'
     show

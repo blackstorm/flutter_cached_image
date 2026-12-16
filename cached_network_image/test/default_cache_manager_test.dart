@@ -1,41 +1,18 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' as io;
 
 import 'package:cached_image/cached_image.dart'
-    show LruCleanupStrategy, TtlCleanupStrategy;
+    show LruCleanupStrategy, MemoryCacheMetadataStore, TtlCleanupStrategy;
 import 'package:cached_image/src/cache/default_cache_manager.dart';
 import 'package:cached_image_platform_interface/cached_image_platform_interface.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hive_ce/hive.dart';
-// ignore: implementation_imports
-import 'package:hive_ce/src/hive_impl.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 
 import 'support/http_clients.dart';
-
-/// A custom object that forces Hive to write a user-defined typeId into
-/// the box file. When the box is later opened without this adapter
-/// registered, Hive throws [HiveError] with "unknown typeId".
-class _CorruptPayload {
-  _CorruptPayload(this.data);
-  final String data;
-}
-
-/// Adapter with typeId 121 — the exact id reported in issue #12.
-class _CorruptPayloadAdapter extends TypeAdapter<_CorruptPayload> {
-  @override
-  final int typeId = 121;
-
-  @override
-  _CorruptPayload read(BinaryReader reader) =>
-      _CorruptPayload(reader.readString());
-
-  @override
-  void write(BinaryWriter writer, _CorruptPayload obj) =>
-      writer.writeString(obj.data);
-}
+import 'support/metadata_stores.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -74,13 +51,15 @@ void main() {
 
   group('DefaultCacheManager constructor', () {
     test('uses default values', () {
-      final manager = DefaultCacheManager();
+      final manager =
+          DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
       expect(manager.stalePeriod, const Duration(days: 7));
       expect(manager.maxNrOfCacheObjects, 200);
     });
 
     test('accepts custom values', () {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         stalePeriod: const Duration(days: 14),
         maxNrOfCacheObjects: 50,
       );
@@ -90,6 +69,7 @@ void main() {
 
     test('accepts custom httpClientFactory', () {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('', 200),
         ),
@@ -107,6 +87,7 @@ void main() {
       });
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => customDir,
       );
 
@@ -122,34 +103,26 @@ void main() {
 
       // Verify files are in the custom directory
       final cacheSubDir =
-          io.Directory('${customDir.path}/cached_network_image_ce');
+          io.Directory('${customDir.path}/cached_network_image');
       expect(cacheSubDir.existsSync(), isTrue);
-
-      final hiveDir =
-          io.Directory('${customDir.path}/cached_network_image_ce/hive');
-      expect(hiveDir.existsSync(), isTrue);
 
       await manager.emptyCache();
       await manager.dispose();
     });
 
-    test('accepts custom metadataDirectoryProvider', () async {
+    test('accepts custom metadataStore', () async {
       final cacheDir =
           io.Directory.systemTemp.createTempSync('custom_file_cache_dir_');
-      final metadataDir =
-          io.Directory.systemTemp.createTempSync('custom_metadata_dir_');
       addTearDown(() {
         try {
           cacheDir.deleteSync(recursive: true);
         } on Object catch (_) {}
-        try {
-          metadataDir.deleteSync(recursive: true);
-        } on Object catch (_) {}
       });
 
+      final store = MemoryCacheMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => cacheDir,
-        metadataDirectoryProvider: () async => metadataDir,
       );
 
       await manager.putFile(
@@ -163,34 +136,17 @@ void main() {
       );
       expect(cached, isNotNull);
       expect(cached!.file.path, contains(cacheDir.path));
-      expect(cached.file.path, isNot(contains(metadataDir.path)));
 
-      final cacheHiveDir =
-          io.Directory('${cacheDir.path}/cached_network_image_ce/hive');
-      expect(cacheHiveDir.existsSync(), isFalse);
-
-      final metadataHiveDir =
-          io.Directory('${metadataDir.path}/cached_network_image_ce/hive');
-      expect(metadataHiveDir.existsSync(), isTrue);
-
-      await manager.dispose();
-
-      final hive = HiveImpl();
-      final box = await hive.openBox<Map>(
-        'cached_network_image_cache',
-        path: metadataHiveDir.path,
-      );
+      // Metadata lives in the injected store, not on disk.
       expect(
-        box.get('https://example.com/custom-metadata-dir.bin'),
+        store.getString('https://example.com/custom-metadata-dir.bin'),
         isNotNull,
       );
-      await box.close();
-      await hive.close();
+
+      await manager.dispose();
     });
 
-    test(
-        'does not invoke cacheDirectoryProvider twice when '
-        'metadataDirectoryProvider is omitted', () async {
+    test('resolves cacheDirectoryProvider once per initialization', () async {
       final providerDirs = <io.Directory>[
         io.Directory.systemTemp.createTempSync('double_invoke_a_'),
         io.Directory.systemTemp.createTempSync('double_invoke_b_'),
@@ -205,6 +161,7 @@ void main() {
 
       var callCount = 0;
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => providerDirs[callCount++],
       );
 
@@ -217,14 +174,13 @@ void main() {
       expect(
         callCount,
         1,
-        reason: 'cacheDirectoryProvider must be resolved once and reused '
-            'for metadata when metadataDirectoryProvider is omitted',
+        reason: 'cacheDirectoryProvider must be resolved once per init',
       );
 
-      final hiveDirOnFirstCall = io.Directory(
-        '${providerDirs[0].path}/cached_network_image_ce/hive',
+      final cacheSubDir = io.Directory(
+        '${providerDirs[0].path}/cached_network_image',
       );
-      expect(hiveDirOnFirstCall.existsSync(), isTrue);
+      expect(cacheSubDir.existsSync(), isTrue);
 
       await manager.dispose();
     });
@@ -234,10 +190,11 @@ void main() {
 
   group('DefaultCacheManager concurrent initialization', () {
     test('parallel operations on cold manager do not throw', () async {
-      final manager = DefaultCacheManager();
+      final manager =
+          DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
 
       // Fire multiple cache operations in parallel before init completes.
-      // Before the fix this would trigger multiple Hive.init / openBox calls.
+      // Before the fix this would trigger multiple metadata store inits.
       final futures = <Future>[];
       for (var i = 0; i < 10; i++) {
         futures.add(
@@ -265,7 +222,8 @@ void main() {
     });
 
     test('parallel getFileFromCache on cold manager do not throw', () async {
-      final manager = DefaultCacheManager();
+      final store = PersistentMemoryMetadataStore();
+      final manager = DefaultCacheManager(metadataStore: store);
 
       // Pre-populate via a single call, then dispose to reset state
       await manager.putFile(
@@ -276,7 +234,7 @@ void main() {
       await manager.dispose();
 
       // Now create a fresh manager and fire parallel reads
-      final manager2 = DefaultCacheManager();
+      final manager2 = DefaultCacheManager(metadataStore: store);
       final futures = List.generate(
         10,
         (_) => manager2.getFileFromCache(
@@ -295,39 +253,31 @@ void main() {
     });
   });
 
-  // ---- Hive isolation from host app ----
+  // ---- Metadata store isolation ----
 
-  group('DefaultCacheManager Hive isolation', () {
-    test('does not conflict with global Hive singleton', () async {
-      // Simulate host app calling Hive.init with a different path
-      // (this would previously cause problems)
-      final hostDir = io.Directory.systemTemp.createTempSync('host_hive_dir_');
-      addTearDown(() {
-        try {
-          hostDir.deleteSync(recursive: true);
-        } on Object catch (_) {}
-      });
+  group('DefaultCacheManager metadata store isolation', () {
+    test('uses only the injected metadata store', () async {
+      final managerStore = MemoryCacheMetadataStore();
+      final unrelatedStore = MemoryCacheMetadataStore();
 
-      // The library's DefaultCacheManager should work independently
-      final manager = DefaultCacheManager();
+      final manager = DefaultCacheManager(metadataStore: managerStore);
       await manager.putFile(
         'https://example.com/isolated.bin',
         [1, 2, 3],
         fileExtension: 'bin',
       );
 
-      final cached = await manager.getFileFromCache(
-        'https://example.com/isolated.bin',
+      expect(
+        managerStore.containsKey('https://example.com/isolated.bin'),
+        isTrue,
       );
-      expect(cached, isNotNull);
+      expect(unrelatedStore.length, 0);
 
       await manager.emptyCache();
       await manager.dispose();
     });
 
-    test(
-        'two DefaultCacheManager instances with separate dirs work independently',
-        () async {
+    test('two managers with separate stores do not share metadata', () async {
       final dir1 = io.Directory.systemTemp.createTempSync('manager1_');
       final dir2 = io.Directory.systemTemp.createTempSync('manager2_');
       addTearDown(() {
@@ -340,9 +290,11 @@ void main() {
       });
 
       final manager1 = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => dir1,
       );
       final manager2 = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => dir2,
       );
 
@@ -357,7 +309,7 @@ void main() {
         fileExtension: 'bin',
       );
 
-      // Both should find their own entries
+      // Each manager finds its own entry only.
       expect(
         await manager1.getFileFromCache('https://example.com/m1.bin'),
         isNotNull,
@@ -365,6 +317,10 @@ void main() {
       expect(
         await manager2.getFileFromCache('https://example.com/m2.bin'),
         isNotNull,
+      );
+      expect(
+        await manager1.getFileFromCache('https://example.com/m2.bin'),
+        isNull,
       );
 
       await manager1.emptyCache();
@@ -375,104 +331,21 @@ void main() {
   });
 
   // ===========================================================================
-  // Regression tests for Hive init issues:
-  //   1. Global Hive.init() conflict with host app
-  //   2. Race condition in _ensureInitialized (concurrent callers)
-  //   3. Cache directory cleanup resilience
+  // Regression tests:
+  //   1. Race condition in _ensureInitialized (concurrent callers)
+  //   2. Cache directory cleanup resilience
   // ===========================================================================
-
-  // ---- Issue 1: Global Hive.init conflict ----
-
-  group('Regression: no global Hive.init conflict', () {
-    test('library works after host app calls Hive.init with a different path',
-        () async {
-      final hostDir = io.Directory.systemTemp.createTempSync('host_hive_init_');
-      addTearDown(() {
-        try {
-          Hive.close();
-          hostDir.deleteSync(recursive: true);
-        } on Object catch (_) {}
-      });
-
-      // Simulate what a host app does: call the global Hive.init
-      Hive.init(hostDir.path);
-
-      // The library should still function correctly using its own private
-      // Hive instance, not the global one.
-      final manager = DefaultCacheManager();
-      await manager.putFile(
-        'https://example.com/after-host-init.bin',
-        [1, 2, 3],
-        fileExtension: 'bin',
-      );
-
-      final cached = await manager.getFileFromCache(
-        'https://example.com/after-host-init.bin',
-      );
-      expect(cached, isNotNull);
-      expect(cached!.originalUrl, 'https://example.com/after-host-init.bin');
-
-      await manager.emptyCache();
-      await manager.dispose();
-    });
-
-    test('host app Hive boxes remain unaffected by library usage', () async {
-      final hostDir =
-          io.Directory.systemTemp.createTempSync('host_hive_boxes_');
-      addTearDown(() {
-        try {
-          Hive.close();
-          hostDir.deleteSync(recursive: true);
-        } on Object catch (_) {}
-      });
-
-      // Host app creates and uses its own box via the global Hive
-      Hive.init(hostDir.path);
-      final hostBox = await Hive.openBox<String>('host_app_box');
-      await hostBox.put('greeting', 'hello');
-
-      // Use the library's cache manager
-      final manager = DefaultCacheManager();
-      await manager.putFile(
-        'https://example.com/no-interference.bin',
-        [10, 20, 30],
-        fileExtension: 'bin',
-      );
-      await manager.emptyCache();
-      await manager.dispose();
-
-      // Host box data should be completely untouched
-      expect(hostBox.get('greeting'), 'hello');
-      await hostBox.close();
-    });
-
-    test('library does not register boxes on the global Hive singleton',
-        () async {
-      // Ensure the global Hive does not know about our box
-      final manager = DefaultCacheManager();
-      await manager.putFile(
-        'https://example.com/global-check.bin',
-        [1],
-        fileExtension: 'bin',
-      );
-
-      // The library's box should NOT be visible on the global Hive
-      expect(Hive.isBoxOpen('cached_network_image_cache'), isFalse);
-
-      await manager.emptyCache();
-      await manager.dispose();
-    });
-  });
 
   // ---- Issue 2: Race condition in _ensureInitialized ----
 
   group('Regression: _ensureInitialized race condition', () {
     test('concurrent putFile calls on a cold manager all succeed', () async {
-      final manager = DefaultCacheManager();
+      final manager =
+          DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
 
       // Launch 20 putFile calls simultaneously on a never-initialized manager.
-      // Before the Completer fix, this would trigger parallel Hive.init and
-      // openBox calls causing exceptions or data corruption.
+      // Before the Completer fix, this would trigger parallel metadata store
+      // initialization causing exceptions or data corruption.
       final futures = List.generate(
         20,
         (i) => manager.putFile(
@@ -502,6 +375,7 @@ void main() {
         () async {
       var downloadCount = 0;
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
             downloadCount++;
@@ -539,6 +413,7 @@ void main() {
 
     test('mixed concurrent operations on a cold manager', () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('img', 200),
         ),
@@ -567,6 +442,7 @@ void main() {
 
       // First call will fail, second will succeed
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async {
           callCount++;
           if (callCount == 1) {
@@ -607,6 +483,7 @@ void main() {
     test('concurrent calls during init failure all receive the same error',
         () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async {
           throw const io.FileSystemException('Simulated init failure');
         },
@@ -636,7 +513,8 @@ void main() {
     });
 
     test('rapid dispose-and-reuse cycle does not corrupt state', () async {
-      final manager = DefaultCacheManager();
+      final store = PersistentMemoryMetadataStore();
+      final manager = DefaultCacheManager(metadataStore: store);
 
       for (var cycle = 0; cycle < 5; cycle++) {
         await manager.putFile(
@@ -658,7 +536,7 @@ void main() {
     });
   });
 
-  // ---- Issue 3: Cache directory / Hive metadata resilience ----
+  // ---- Issue 3: Cache directory / metadata resilience ----
 
   group('Regression: cache directory resilience', () {
     test('recreates cache directory if deleted during lifetime before putFile',
@@ -672,6 +550,7 @@ void main() {
       });
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => customDir,
       );
 
@@ -682,7 +561,7 @@ void main() {
       );
 
       final cacheSubDir =
-          io.Directory('${customDir.path}/cached_network_image_ce');
+          io.Directory('${customDir.path}/cached_network_image');
       if (cacheSubDir.existsSync()) {
         cacheSubDir.deleteSync(recursive: true);
       }
@@ -713,6 +592,7 @@ void main() {
       });
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => customDir,
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('runtime-download', 200),
@@ -726,7 +606,7 @@ void main() {
       );
 
       final cacheSubDir =
-          io.Directory('${customDir.path}/cached_network_image_ce');
+          io.Directory('${customDir.path}/cached_network_image');
       if (cacheSubDir.existsSync()) {
         cacheSubDir.deleteSync(recursive: true);
       }
@@ -742,17 +622,18 @@ void main() {
       await manager.dispose();
     });
 
-    test('recovers when Hive metadata dir is deleted but cache files remain',
-        () async {
+    test('recovers when metadata is cleared but cache files remain', () async {
       final customDir =
-          io.Directory.systemTemp.createTempSync('resilience_hive_');
+          io.Directory.systemTemp.createTempSync('resilience_store_');
       addTearDown(() {
         try {
           customDir.deleteSync(recursive: true);
         } on Object catch (_) {}
       });
 
+      final store = PersistentMemoryMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
       await manager.putFile(
@@ -771,18 +652,15 @@ void main() {
 
       await manager.dispose();
 
-      // Simulate OS purging the Hive directory (but not the cache files)
-      final hiveDir =
-          io.Directory('${customDir.path}/cached_network_image_ce/hive');
-      if (hiveDir.existsSync()) {
-        hiveDir.deleteSync(recursive: true);
-      }
+      // Simulate the host store losing metadata while cache files remain.
+      store.clear();
 
       // Verify the image file still exists
       expect(io.File(filePath).existsSync(), isTrue);
 
       // Re-create the manager — it should re-initialize cleanly
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
 
@@ -810,20 +688,16 @@ void main() {
     test('reconciles orphaned cache files with a grace window', () async {
       final cacheDir =
           io.Directory.systemTemp.createTempSync('orphan_file_cache_');
-      final metadataDir =
-          io.Directory.systemTemp.createTempSync('orphan_metadata_');
       addTearDown(() {
         try {
           cacheDir.deleteSync(recursive: true);
         } on Object catch (_) {}
-        try {
-          metadataDir.deleteSync(recursive: true);
-        } on Object catch (_) {}
       });
 
+      final store = PersistentMemoryMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => cacheDir,
-        metadataDirectoryProvider: () async => metadataDir,
       );
 
       const oldUrl = 'https://example.com/orphan-old.bin';
@@ -845,15 +719,12 @@ void main() {
       );
       await recentFile.setLastModified(DateTime.now());
 
-      final hiveDir =
-          io.Directory('${metadataDir.path}/cached_network_image_ce/hive');
-      if (hiveDir.existsSync()) {
-        hiveDir.deleteSync(recursive: true);
-      }
+      // Simulate metadata loss while the files remain on disk.
+      store.clear();
 
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => cacheDir,
-        metadataDirectoryProvider: () async => metadataDir,
       );
 
       expect(await manager2.getFileFromCache(oldUrl), isNull);
@@ -870,68 +741,7 @@ void main() {
       await manager2.dispose();
     });
 
-    test(
-        'orphan sweep from one metadataDirectoryProvider does not delete '
-        'cache files owned by another sharing the same cacheDirectoryProvider',
-        () async {
-      final sharedCacheDir =
-          io.Directory.systemTemp.createTempSync('shared_cache_dir_');
-      final metadataDirA =
-          io.Directory.systemTemp.createTempSync('isolation_metadata_a_');
-      final metadataDirB =
-          io.Directory.systemTemp.createTempSync('isolation_metadata_b_');
-      addTearDown(() {
-        for (final dir in [sharedCacheDir, metadataDirA, metadataDirB]) {
-          try {
-            dir.deleteSync(recursive: true);
-          } on Object catch (_) {}
-        }
-      });
-
-      final managerA = DefaultCacheManager(
-        cacheDirectoryProvider: () async => sharedCacheDir,
-        metadataDirectoryProvider: () async => metadataDirA,
-      );
-      final managerB = DefaultCacheManager(
-        cacheDirectoryProvider: () async => sharedCacheDir,
-        metadataDirectoryProvider: () async => metadataDirB,
-      );
-
-      const bUrl = 'https://example.com/isolation-b-only.bin';
-      await managerB.putFile(bUrl, [4, 5, 6], fileExtension: 'bin');
-      final bCached = await managerB.getFileFromCache(bUrl);
-      expect(bCached, isNotNull);
-      final bFile = bCached!.file as io.File;
-
-      // Make B's file look old enough to be eligible for orphan deletion
-      // by a sweep that has no knowledge of it.
-      await bFile.setLastModified(
-        DateTime.now().subtract(const Duration(minutes: 10)),
-      );
-
-      await managerA.dispose();
-
-      // A fresh manager A instance: same cacheDirectoryProvider as B, but a
-      // different metadataDirectoryProvider. Its cold-start orphan sweep
-      // must not see (and delete) a file it doesn't own.
-      final managerA2 = DefaultCacheManager(
-        cacheDirectoryProvider: () async => sharedCacheDir,
-        metadataDirectoryProvider: () async => metadataDirA,
-      );
-      await managerA2.getFileFromCache('trigger-init');
-
-      // dispose() awaits the in-flight cleanup sweep, so by the time this
-      // returns the sweep has run to completion; it should find nothing of
-      // B's to delete.
-      await managerA2.dispose();
-
-      expect(bFile.existsSync(), isTrue);
-      expect(await managerB.getFileFromCache(bUrl), isNotNull);
-
-      await managerB.dispose();
-    });
-
-    test('recovers when cache files are deleted but Hive metadata remains',
+    test('recovers when cache files are deleted but metadata remains',
         () async {
       final customDir =
           io.Directory.systemTemp.createTempSync('resilience_files_');
@@ -942,6 +752,7 @@ void main() {
       });
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => customDir,
       );
       await manager.putFile(
@@ -954,7 +765,7 @@ void main() {
           await manager.getFileFromCache('https://example.com/file-gone.bin');
       expect(cached, isNotNull);
 
-      // Simulate OS purging just the cached image file (not Hive data)
+      // Simulate OS purging just the cached image file (not metadata)
       final imageFile = cached!.file as io.File;
       await imageFile.delete();
 
@@ -986,7 +797,9 @@ void main() {
         } on Object catch (_) {}
       });
 
+      final store = PersistentMemoryMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
       await manager.putFile(
@@ -998,13 +811,14 @@ void main() {
 
       // Nuke the entire cache directory tree
       final cacheSubDir =
-          io.Directory('${customDir.path}/cached_network_image_ce');
+          io.Directory('${customDir.path}/cached_network_image');
       if (cacheSubDir.existsSync()) {
         cacheSubDir.deleteSync(recursive: true);
       }
 
       // Re-create and verify it rebuilds from scratch
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
 
@@ -1038,6 +852,7 @@ void main() {
       });
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         cacheDirectoryProvider: () async => supportDir,
       );
 
@@ -1061,24 +876,20 @@ void main() {
     });
   });
 
-  // ---- Issue 4: Hive box corruption recovery (#12) ----
-  //
-  // Reproduces the exact crash: "HiveError: Cannot read, unknown typeId: 121".
-  // A custom TypeAdapter writes an entry with typeId 121 into the cache box.
-  // When the box is re-opened without that adapter registered, openBox throws
-  // HiveError. The fix should catch this and delete + recreate the box.
+  // ---- Corrupted metadata recovery ----
 
-  group('Regression: Hive box corruption recovery', () {
-    test('recovers from corrupted Hive box on init', () async {
-      final customDir = io.Directory.systemTemp.createTempSync('corrupt_hive_');
+  group('Regression: corrupted metadata recovery', () {
+    test('ignores corrupted metadata and keeps working', () async {
+      final customDir = io.Directory.systemTemp.createTempSync('corrupt_meta_');
       addTearDown(() {
         try {
           customDir.deleteSync(recursive: true);
         } on Object catch (_) {}
       });
 
-      // First, create a valid cache entry so files exist on disk.
+      final store = PersistentMemoryMetadataStore();
       final manager1 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
       await manager1.putFile(
@@ -1086,32 +897,17 @@ void main() {
         [1, 2, 3],
         fileExtension: 'bin',
       );
-      final cached1 = await manager1.getFileFromCache(
-        'https://example.com/corrupt-test.bin',
-      );
-      expect(cached1, isNotNull);
       await manager1.dispose();
 
-      // Poison the same Hive box by writing an entry with a custom
-      // TypeAdapter (typeId 121). This simulates cross-isolate corruption
-      // or leftover data from a removed adapter.
-      final hivePath = '${customDir.path}/cached_network_image_ce/hive';
-      final poisonHive = HiveImpl();
-      poisonHive.registerAdapter(_CorruptPayloadAdapter());
-      final poisonBox = await poisonHive.openBox(
-        'cached_network_image_cache',
-        path: hivePath,
-      );
-      await poisonBox.put('__corrupt__', _CorruptPayload('bad'));
-      await poisonBox.close();
-      await poisonHive.close();
+      // Corrupt the stored metadata JSON.
+      store.putString('https://example.com/corrupt-test.bin', '{not valid');
 
-      // Re-create the manager — it should recover from corruption.
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
 
-      // Old entry is gone (box was wiped), but no crash.
+      // The corrupted entry is ignored rather than throwing.
       final cached2 = await manager2.getFileFromCache(
         'https://example.com/corrupt-test.bin',
       );
@@ -1133,7 +929,8 @@ void main() {
       await manager2.dispose();
     });
 
-    test('concurrent callers all succeed after corruption recovery', () async {
+    test('concurrent callers all succeed with corrupted metadata present',
+        () async {
       final customDir =
           io.Directory.systemTemp.createTempSync('corrupt_concurrent_');
       addTearDown(() {
@@ -1142,8 +939,9 @@ void main() {
         } on Object catch (_) {}
       });
 
-      // Create a valid cache first, then poison the box.
+      final store = PersistentMemoryMetadataStore();
       final manager1 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
       await manager1.putFile(
@@ -1153,20 +951,11 @@ void main() {
       );
       await manager1.dispose();
 
-      // Poison the box with an unregistered typeId entry.
-      final hivePath = '${customDir.path}/cached_network_image_ce/hive';
-      final poisonHive = HiveImpl();
-      poisonHive.registerAdapter(_CorruptPayloadAdapter());
-      final poisonBox = await poisonHive.openBox(
-        'cached_network_image_cache',
-        path: hivePath,
-      );
-      await poisonBox.put('__corrupt__', _CorruptPayload('bad'));
-      await poisonBox.close();
-      await poisonHive.close();
+      // Corrupt the stored metadata JSON.
+      store.putString('https://example.com/pre-corruption.bin', '{not valid');
 
-      // Create a new manager and fire concurrent operations.
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => customDir,
       );
 
@@ -1198,9 +987,11 @@ void main() {
 
   group('DefaultCacheManager cache operations', () {
     late DefaultCacheManager manager;
+    late PersistentMemoryMetadataStore store;
 
     setUp(() {
-      manager = DefaultCacheManager();
+      store = PersistentMemoryMetadataStore();
+      manager = DefaultCacheManager(metadataStore: store);
     });
 
     tearDown(() async {
@@ -1313,7 +1104,7 @@ void main() {
       await manager.putFile(url, [1, 2], fileExtension: 'bin');
       await manager.dispose();
 
-      manager = DefaultCacheManager();
+      manager = DefaultCacheManager(metadataStore: store);
       final cached = await manager.getFileFromCache(url);
       expect(cached, isNotNull);
     });
@@ -1339,6 +1130,7 @@ void main() {
       ];
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
             expect(request.url.toString(), 'https://example.com/download.png');
@@ -1366,6 +1158,7 @@ void main() {
 
     test('downloads with progress reporting', () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient.streaming(
           (request, bodyStream) async {
             final controller = StreamController<List<int>>();
@@ -1399,6 +1192,7 @@ void main() {
       String? receivedAuth;
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
             receivedAuth = request.headers['Authorization'];
@@ -1419,6 +1213,7 @@ void main() {
         () async {
       var responseBodyCanceled = false;
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient.streaming(
           (request, bodyStream) async {
             late final StreamController<List<int>> controller;
@@ -1450,6 +1245,7 @@ void main() {
 
     test('error on HTTP 500 is propagated to stream', () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('Server Error', 500),
         ),
@@ -1473,6 +1269,7 @@ void main() {
       var downloadCount = 0;
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
             downloadCount++;
@@ -1501,6 +1298,7 @@ void main() {
       var downloadCount = 0;
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         stalePeriod: Duration.zero, // Expire immediately
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
@@ -1527,6 +1325,7 @@ void main() {
     test('handles 404 on re-download of existing cached entry', () async {
       var callCount = 0;
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         stalePeriod: Duration.zero,
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
@@ -1571,7 +1370,7 @@ void main() {
     late DefaultCacheManager manager;
 
     setUp(() {
-      manager = DefaultCacheManager();
+      manager = DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
     });
 
     tearDown(() async {
@@ -1606,6 +1405,7 @@ void main() {
 
     test('delegates to getFileStream when no resize needed', () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('img-data', 200),
         ),
@@ -1622,6 +1422,7 @@ void main() {
       String? receivedAuth;
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async {
             receivedAuth = request.headers['Authorization'];
@@ -1644,6 +1445,7 @@ void main() {
 
     test('uses key parameter', () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('img-data', 200),
         ),
@@ -1661,6 +1463,7 @@ void main() {
     test('_getFileExtensionFromUrl extracts extension', () async {
       // We test this indirectly through putFile / getFileStream
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('data', 200),
         ),
@@ -1679,7 +1482,8 @@ void main() {
     });
 
     test('_generateRelativePath produces consistent paths', () async {
-      final manager = DefaultCacheManager();
+      final manager =
+          DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
       // Same URL should produce same cache file
       const url = 'https://example.com/consistent.png';
 
@@ -1697,7 +1501,9 @@ void main() {
   group('DefaultCacheManager._cleanupOldFiles', () {
     test('removes expired entries during initialization', () async {
       // First, put an entry with zero stale period
+      final store = PersistentMemoryMetadataStore();
       final manager1 = DefaultCacheManager(
+        metadataStore: store,
         stalePeriod: Duration.zero,
       );
 
@@ -1711,7 +1517,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
       // Create a new manager — _ensureInitialized triggers _cleanupOldFiles
-      final manager2 = DefaultCacheManager();
+      final manager2 = DefaultCacheManager(metadataStore: store);
 
       // Trigger initialization by accessing the cache
       await manager2.getFileFromCache('dummy-key-to-trigger-init');
@@ -1719,17 +1525,19 @@ void main() {
       // Give cleanup a moment to run (it runs unawaited)
       await Future<void>.delayed(const Duration(milliseconds: 100));
 
-      // The expired entry might have been cleaned up
-      final cached = await manager2.getFileFromCache(url);
       // Entry should be cleaned up since it's expired
+      final cached = await manager2.getFileFromCache(url);
       expect(cached, isNull);
+      expect(store.containsKey(url), isFalse);
 
       await manager2.emptyCache();
       await manager2.dispose();
     });
 
     test('respects maxNrOfCacheObjects limit', () async {
+      final store = PersistentMemoryMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         maxNrOfCacheObjects: 2,
       );
 
@@ -1748,6 +1556,7 @@ void main() {
 
       // Re-initialize — cleanup should trim to maxNrOfCacheObjects
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         maxNrOfCacheObjects: 2,
       );
 
@@ -1780,7 +1589,9 @@ void main() {
         } on Object catch (_) {}
       });
 
+      final store = PersistentMemoryMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => cacheDir,
         maxNrOfCacheObjects: 2,
       );
@@ -1800,6 +1611,7 @@ void main() {
       // Re-initialize — construction triggers an unawaited cleanup sweep
       // that must trim `total` entries down to maxNrOfCacheObjects.
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => cacheDir,
         maxNrOfCacheObjects: 2,
       );
@@ -1809,16 +1621,7 @@ void main() {
       // kicked off during initialization before returning.
       await manager2.dispose();
 
-      final hiveDir =
-          io.Directory('${cacheDir.path}/cached_network_image_ce/hive');
-      final hive = HiveImpl();
-      final box = await hive.openBox<Map>(
-        'cached_network_image_cache',
-        path: hiveDir.path,
-      );
-      expect(box.length, lessThanOrEqualTo(2));
-      await box.close();
-      await hive.close();
+      expect(store.length, lessThanOrEqualTo(2));
     });
   });
 
@@ -1872,12 +1675,13 @@ void main() {
     });
 
     test('connectionParameters defaults to null', () {
-      manager = DefaultCacheManager();
+      manager = DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
       expect(manager.connectionParameters, isNull);
     });
 
     test('accepts connectionParameters', () {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         connectionParameters: ConnectionParameters(
           connectionTimeout: const Duration(seconds: 10),
           requestTimeout: const Duration(seconds: 30),
@@ -1897,6 +1701,7 @@ void main() {
     test('connectionTimeout triggers TimeoutException when server is slow',
         () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         connectionParameters: ConnectionParameters(
           connectionTimeout: const Duration(milliseconds: 100),
         ),
@@ -1917,6 +1722,7 @@ void main() {
     test('requestTimeout triggers TimeoutException when stream stalls',
         () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         connectionParameters: ConnectionParameters(
           requestTimeout: const Duration(milliseconds: 100),
         ),
@@ -1941,6 +1747,7 @@ void main() {
 
     test('no timeout when connectionParameters is null', () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('data', 200),
         ),
@@ -1955,6 +1762,7 @@ void main() {
 
     test('successful download with connectionParameters set', () async {
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         connectionParameters: ConnectionParameters(
           connectionTimeout: const Duration(seconds: 5),
           requestTimeout: const Duration(seconds: 5),
@@ -1977,6 +1785,7 @@ void main() {
       var requestAborted = false;
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         connectionParameters: ConnectionParameters(
           connectionTimeout: const Duration(milliseconds: 50),
         ),
@@ -2014,6 +1823,7 @@ void main() {
       var abortedBeforeBodyCompleted = false;
 
       manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         connectionParameters: ConnectionParameters(
           connectionTimeout: const Duration(milliseconds: 20),
         ),
@@ -2053,11 +1863,13 @@ void main() {
     });
   });
 
-  // ---- Hive String Key Length Limit ----
+  // ---- Metadata store key length limit ----
 
-  group('Hive string key length limit fix', () {
-    test('handles keys longer than 255 characters without HiveError', () async {
+  group('metadata store key length limit fix', () {
+    test('sanitizes keys longer than 255 characters', () async {
+      final store = MemoryCacheMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('data', 200),
         ),
@@ -2067,6 +1879,11 @@ void main() {
 
       // 1. putFile
       await manager.putFile(longKey, [1, 2, 3], fileExtension: 'bin');
+
+      // Stored key must stay within the 255-char KV limit.
+      expect(store.keys, hasLength(1));
+      expect(store.keys.single.length, lessThanOrEqualTo(255));
+      expect(store.containsKey(longKey), isFalse);
 
       // 2. getFileFromCache
       final cached = await manager.getFileFromCache(longKey);
@@ -2094,24 +1911,18 @@ void main() {
         } on Object catch (_) {}
       });
 
+      final store = MemoryCacheMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
       );
       const url = 'https://example.com/touch-put.bin';
       await manager.putFile(url, [1, 2, 3], fileExtension: 'bin');
+
+      final raw = jsonDecode(store.getString(url)!) as Map<String, dynamic>;
+      expect(raw['touchedAt'], isNotNull);
+
       await manager.dispose();
-
-      // Read raw Hive entry to inspect touchedAt
-      final hivePath = '${dir.path}/cached_network_image_ce/hive';
-      final hive = HiveImpl();
-      final box =
-          await hive.openBox<Map>('cached_network_image_cache', path: hivePath);
-      final raw = box.get(url);
-      await box.close();
-      await hive.close();
-
-      expect(raw, isNotNull);
-      expect(raw!['touchedAt'], isNotNull);
     });
 
     test('getFileFromCache updates touchedAt to a more recent time', () async {
@@ -2122,49 +1933,31 @@ void main() {
         } on Object catch (_) {}
       });
 
+      final store = MemoryCacheMetadataStore();
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
       );
       const url = 'https://example.com/touch-get.bin';
       await manager.putFile(url, [1, 2, 3], fileExtension: 'bin');
-      await manager.dispose();
 
-      // Read initial touchedAt
-      final hivePath = '${dir.path}/cached_network_image_ce/hive';
-      final hive1 = HiveImpl();
-      final box1 = await hive1.openBox<Map>(
-        'cached_network_image_cache',
-        path: hivePath,
-      );
-      final raw1 = box1.get(url);
-      final t0 = raw1!['touchedAt'] as int;
-      await box1.close();
-      await hive1.close();
+      final raw1 = jsonDecode(store.getString(url)!) as Map<String, dynamic>;
+      final t0 = raw1['touchedAt'] as int;
 
       // Wait to ensure time advances
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
       // Access the file — triggers unawaited _touchEntry
-      final manager2 = DefaultCacheManager(
-        cacheDirectoryProvider: () async => dir,
-      );
-      await manager2.getFileFromCache(url);
+      await manager.getFileFromCache(url);
       // Pump the event loop to let the fire-and-forget write complete
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      await manager2.dispose();
 
-      // Read updated touchedAt
-      final hive2 = HiveImpl();
-      final box2 = await hive2.openBox<Map>(
-        'cached_network_image_cache',
-        path: hivePath,
-      );
-      final raw2 = box2.get(url);
-      final t1 = raw2!['touchedAt'] as int;
-      await box2.close();
-      await hive2.close();
+      final raw2 = jsonDecode(store.getString(url)!) as Map<String, dynamic>;
+      final t1 = raw2['touchedAt'] as int;
 
       expect(t1, greaterThan(t0));
+
+      await manager.dispose();
     });
   });
 
@@ -2175,7 +1968,7 @@ void main() {
     // getFileFromCache, which would touch entries and disturb the eviction
     // order being tested.
     Future<int> countCachedFiles(io.Directory dir) async {
-      final cacheFileDir = io.Directory('${dir.path}/cached_network_image_ce');
+      final cacheFileDir = io.Directory('${dir.path}/cached_network_image');
       if (!await cacheFileDir.exists()) return 0;
       final entries = await cacheFileDir.list().toList();
       return entries
@@ -2193,7 +1986,9 @@ void main() {
       });
 
       // Step 1: Add 5 entries with comfortably-future expiry
+      final store = PersistentMemoryMetadataStore();
       final manager1 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const LruCleanupStrategy(),
@@ -2223,6 +2018,7 @@ void main() {
 
       // Step 3: Re-create manager — _doInit triggers _cleanupOldFiles
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const LruCleanupStrategy(),
@@ -2263,7 +2059,9 @@ void main() {
 
       // Add 5 entries with different but all-future validTill values.
       // 'ttl-c' and 'ttl-d' have the longest TTL and should survive.
+      final store = PersistentMemoryMetadataStore();
       final manager1 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const TtlCleanupStrategy(),
@@ -2289,6 +2087,7 @@ void main() {
 
       // Re-initialize to trigger cleanup
       final manager2 = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const TtlCleanupStrategy(),
@@ -2328,15 +2127,15 @@ void main() {
         } on Object catch (_) {}
       });
 
-      final hivePath = '${dir.path}/cached_network_image_ce/hive';
-      final cacheFileDir = '${dir.path}/cached_network_image_ce';
+      final store = PersistentMemoryMetadataStore();
+      final cacheFileDir = '${dir.path}/cached_network_image';
 
       // Create cache directory structure
-      await io.Directory(hivePath).create(recursive: true);
+      await io.Directory(cacheFileDir).create(recursive: true);
 
-      // Inject legacy entries (no touchedAt) directly into Hive.
+      // Inject legacy entries (no touchedAt) directly into the store.
       // We use different validTill so the fallback ordering is deterministic.
-      // Keys are short (<255) so _sanitizeBoxKey is a no-op.
+      // Keys are short (<255) so _sanitizeMetaKey is a no-op.
       final legacyEntries = [
         ('leg-a', DateTime.now().add(const Duration(minutes: 10))),
         ('leg-b', DateTime.now().add(const Duration(minutes: 20))),
@@ -2344,12 +2143,6 @@ void main() {
         ('leg-d', DateTime.now().add(const Duration(hours: 2))),
         ('leg-e', DateTime.now().add(const Duration(hours: 3))),
       ];
-
-      final injectionHive = HiveImpl();
-      final injectionBox = await injectionHive.openBox<Map>(
-        'cached_network_image_cache',
-        path: hivePath,
-      );
 
       for (final (k, validTill) in legacyEntries) {
         // Build map without touchedAt (legacy entry)
@@ -2359,7 +2152,7 @@ void main() {
           validTill: validTill,
         );
         final map = meta.toMap(); // touchedAt is null so it's omitted
-        await injectionBox.put(k, map);
+        store.putString(k, jsonEncode(map));
 
         // Create a real file on disk so getFileFromCache doesn't report it missing
         final file = io.File('$cacheFileDir/$k.bin');
@@ -2367,13 +2160,11 @@ void main() {
         await file.writeAsBytes([1, 2, 3]);
       }
 
-      await injectionBox.close();
-      await injectionHive.close();
-
       // Open manager with LRU strategy and maxNrOfCacheObjects: 2
       // LRU falls back to effectiveTouchedAt = validTill for null-touchedAt entries
       // so it behaves like TTL: shortest validTill evicted first.
       final manager = DefaultCacheManager(
+        metadataStore: store,
         cacheDirectoryProvider: () async => dir,
         maxNrOfCacheObjects: 2,
         cleanupStrategy: const LruCleanupStrategy(),

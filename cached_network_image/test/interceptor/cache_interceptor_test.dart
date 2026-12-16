@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' as io;
 
+import 'package:cached_image/src/cache/cache_metadata_store.dart';
 import 'package:cached_image/src/cache/default_cache_manager.dart';
 import 'package:cached_image/src/cache/interceptors/cache_interceptor.dart';
 import 'package:cached_image_platform_interface/cached_image_platform_interface.dart';
@@ -9,6 +10,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
+
+import '../support/metadata_stores.dart';
 
 // Minimal PNG bytes (1x1 transparent pixel)
 final _pngBytes = Uint8List.fromList([
@@ -148,6 +151,7 @@ void main() {
 
       final interceptor = _ResolvingHitInterceptor(modifiedFileInfo);
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         cacheInterceptors: [interceptor],
       );
@@ -172,6 +176,7 @@ void main() {
 
       final interceptor = _RejectingHitInterceptor();
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         cacheInterceptors: [interceptor],
       );
@@ -209,6 +214,7 @@ void main() {
 
       final interceptor = _ResolvingMissInterceptor(syntheticFileInfo);
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         cacheInterceptors: [interceptor],
       );
@@ -223,7 +229,7 @@ void main() {
   });
 
   group('onStore interceptor', () {
-    test('reject() — Hive metadata not written, subsequent lookup is a miss',
+    test('reject() — metadata not written, subsequent lookup is a miss',
         () async {
       var callCount = 0;
       final mockClient = http_testing.MockClient((request) async {
@@ -233,12 +239,13 @@ void main() {
 
       final interceptor = _RejectingStoreInterceptor();
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         cacheInterceptors: [interceptor],
       );
       addTearDown(manager.dispose);
 
-      // First fetch: downloaded successfully, but metadata not written to Hive.
+      // First fetch: downloaded successfully, but metadata not written.
       await firstFileInfo(manager.getFileStream(_storeUrl1));
       expect(callCount, 1);
 
@@ -258,6 +265,7 @@ void main() {
 
       // No cache interceptors — default onStore behaviour allows storage.
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
       );
       addTearDown(manager.dispose);
@@ -278,6 +286,7 @@ void main() {
 
       final interceptor = _RejectingStoreInterceptor();
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         cacheDirectoryProvider: () async => testTempDir,
         cacheInterceptors: [interceptor],
@@ -289,7 +298,7 @@ void main() {
       // Derive the expected file path using the same formula as DefaultCacheManager.
       final keyHash = _storeUrl3.hashCode.toUnsigned(32).toRadixString(16);
       final expectedFile = io.File(
-        '${testTempDir.path}/cached_network_image_ce/$keyHash.png',
+        '${testTempDir.path}/cached_network_image/$keyHash.png',
       );
       expect(await expectedFile.exists(), isFalse,
           reason: 'onStore reject() must delete the written file');
@@ -307,7 +316,9 @@ void main() {
       });
 
       // Populate cache for _hitRejectMissUrl.
+      final store = PersistentMemoryMetadataStore();
       final setupManager = DefaultCacheManager(
+        metadataStore: store,
         httpClientFactory: () => mockClient,
         cacheDirectoryProvider: () async => testTempDir,
       );
@@ -335,6 +346,7 @@ void main() {
       final resolvingMiss = _ResolvingMissInterceptor(syntheticFileInfo);
 
       final manager = DefaultCacheManager(
+        metadataStore: store,
         httpClientFactory: () => mockClient,
         cacheDirectoryProvider: () async => testTempDir,
         cacheInterceptors: [rejectingHit, resolvingMiss],

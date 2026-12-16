@@ -206,19 +206,15 @@ void main() {
   });
 
   group('CachedNetworkImageProvider.defaultCacheManager', () {
-    test('has a default value of DefaultCacheManager', () {
-      expect(
-        CachedNetworkImageProvider.defaultCacheManager,
-        isA<DefaultCacheManager>(),
-      );
-    });
+    test('can be set and replaced by the host app', () {
+      final first = MockBaseCacheManager();
+      final second = MockBaseCacheManager();
 
-    test('can be replaced', () {
-      final original = CachedNetworkImageProvider.defaultCacheManager;
-      final mockManager = MockBaseCacheManager();
-      CachedNetworkImageProvider.defaultCacheManager = mockManager;
-      expect(CachedNetworkImageProvider.defaultCacheManager, same(mockManager));
-      CachedNetworkImageProvider.defaultCacheManager = original;
+      CachedNetworkImageProvider.defaultCacheManager = first;
+      expect(CachedNetworkImageProvider.defaultCacheManager, same(first));
+
+      CachedNetworkImageProvider.defaultCacheManager = second;
+      expect(CachedNetworkImageProvider.defaultCacheManager, same(second));
     });
   });
 

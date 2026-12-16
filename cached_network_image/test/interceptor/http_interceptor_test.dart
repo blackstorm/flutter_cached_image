@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' as io;
 
+import 'package:cached_image/src/cache/cache_metadata_store.dart';
 import 'package:cached_image/src/cache/default_cache_manager.dart';
 import 'package:cached_image/src/cache/interceptors/http_interceptor.dart';
 import 'package:cached_image_platform_interface/cached_image_platform_interface.dart';
@@ -139,6 +140,7 @@ void main() {
 
       const interceptor = _HeaderMutatingInterceptor('X-Custom', 'hello');
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -160,6 +162,7 @@ void main() {
 
       const interceptor = _UrlMutatingInterceptor(redirectedUrl);
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -179,6 +182,7 @@ void main() {
 
       final interceptor = _ResolvingRequestInterceptor(_pngBytes);
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -213,6 +217,7 @@ void main() {
 
       final interceptor = _ResponseReplacingInterceptor(replacement);
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -232,6 +237,7 @@ void main() {
 
       final interceptor = _PassthroughResponseInterceptor();
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -253,6 +259,7 @@ void main() {
 
       final interceptor = _ErrorResolvingInterceptor(_pngBytes);
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -271,6 +278,7 @@ void main() {
 
       final interceptor = _PassthroughErrorInterceptor();
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         httpInterceptors: [interceptor],
       );
@@ -289,6 +297,7 @@ void main() {
           http_testing.MockClient((_) async => http.Response('Not Found', 404));
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => mockClient,
         cacheDirectoryProvider: () async => testTempDir,
         httpInterceptors: [interceptor],

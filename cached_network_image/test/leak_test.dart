@@ -1,5 +1,5 @@
 /// Leak tests to verify that all resources (StreamControllers, HTTP clients,
-/// Hive boxes, subscriptions, file handles) are properly cleaned up in
+/// metadata stores, subscriptions, file handles) are properly cleaned up in
 /// both success and error paths.
 ///
 /// These tests document and verify the cleanup contracts of the library,
@@ -23,6 +23,7 @@ import 'package:http/testing.dart' as http_testing;
 
 import 'fake_cache_manager.dart';
 import 'image_data.dart';
+import 'support/metadata_stores.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -63,6 +64,7 @@ void main() {
   group('Leak: getFileStream StreamController', () {
     test('StreamController is closed after successful download', () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('data', 200),
         ),
@@ -82,6 +84,7 @@ void main() {
 
     test('StreamController is closed after HTTP error', () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('err', 500),
         ),
@@ -103,6 +106,7 @@ void main() {
     test('StreamController is closed when download throws mid-stream',
         () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient.streaming(
           (request, bodyStream) async {
             final controller = StreamController<List<int>>();
@@ -140,6 +144,7 @@ void main() {
       var closeCalls = 0;
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () {
           factoryCalls++;
           final mock = http_testing.MockClient(
@@ -174,6 +179,7 @@ void main() {
       var closeCalls = 0;
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () {
           final mock = http_testing.MockClient(
             (request) async => http.Response('fail', 500),
@@ -200,6 +206,7 @@ void main() {
       var closeCalls = 0;
 
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () {
           final mock = http_testing.MockClient(
             (request) async =>
@@ -227,6 +234,7 @@ void main() {
       var factoryCalls = 0;
       var closeCalls = 0;
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () {
           factoryCalls++;
           return _CloseTrackingClient(
@@ -301,6 +309,7 @@ void main() {
   group('Leak: file sink closure', () {
     test('file sink is closed on successful download', () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient(
           (request) async => http.Response('data-for-sink', 200),
         ),
@@ -326,6 +335,7 @@ void main() {
 
     test('file sink is closed when stream errors mid-download', () async {
       final manager = DefaultCacheManager(
+        metadataStore: MemoryCacheMetadataStore(),
         httpClientFactory: () => http_testing.MockClient.streaming(
           (request, bodyStream) async {
             final controller = StreamController<List<int>>();
@@ -652,33 +662,37 @@ void main() {
   });
 
   // ===========================================================================
-  // 7. Hive box lifecycle
+  // 7. Metadata store lifecycle
   // ===========================================================================
-  group('Leak: Hive box lifecycle', () {
-    test('dispose closes the Hive box', () async {
-      final manager = DefaultCacheManager();
+  group('Leak: metadata store lifecycle', () {
+    test('dispose disposes the injected metadata store', () async {
+      final store = PersistentMemoryMetadataStore();
+      final manager = DefaultCacheManager(metadataStore: store);
       await manager.putFile(
-        'https://example.com/hive-dispose.bin',
+        'https://example.com/store-dispose.bin',
         [1, 2, 3],
         fileExtension: 'bin',
       );
 
-      // dispose() should close the box without error
+      // dispose() should dispose the store without error
       await manager.dispose();
+      expect(store.disposeCount, 1);
 
-      // Re-opening should work (box was properly closed)
-      final manager2 = DefaultCacheManager();
+      // Re-creating a manager over the same persistent store still works.
+      final manager2 = DefaultCacheManager(metadataStore: store);
       final cached = await manager2.getFileFromCache(
-        'https://example.com/hive-dispose.bin',
+        'https://example.com/store-dispose.bin',
       );
       expect(cached, isNotNull);
 
       await manager2.emptyCache();
       await manager2.dispose();
+      expect(store.disposeCount, 2);
     });
 
     test('double dispose does not throw', () async {
-      final manager = DefaultCacheManager();
+      final manager =
+          DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
       await manager.putFile(
         'https://example.com/double-dispose.bin',
         [1, 2],
@@ -686,12 +700,13 @@ void main() {
       );
 
       await manager.dispose();
-      // Second dispose should be safe (box already closed)
+      // Second dispose should be safe (store already disposed)
       await manager.dispose();
     });
 
     test('emptyCache followed by dispose is safe', () async {
-      final manager = DefaultCacheManager();
+      final store = PersistentMemoryMetadataStore();
+      final manager = DefaultCacheManager(metadataStore: store);
       await manager.putFile(
         'https://example.com/empty-then-dispose.bin',
         [1, 2, 3],
@@ -702,7 +717,7 @@ void main() {
       await manager.dispose();
 
       // Re-open and verify it's empty
-      final manager2 = DefaultCacheManager();
+      final manager2 = DefaultCacheManager(metadataStore: store);
       final cached = await manager2.getFileFromCache(
         'https://example.com/empty-then-dispose.bin',
       );
@@ -712,7 +727,8 @@ void main() {
     });
 
     test('operations after dispose re-initialize gracefully', () async {
-      final manager = DefaultCacheManager();
+      final manager =
+          DefaultCacheManager(metadataStore: MemoryCacheMetadataStore());
       await manager.putFile(
         'https://example.com/reuse-after-dispose.bin',
         [1],
@@ -720,7 +736,12 @@ void main() {
       );
       await manager.dispose();
 
-      // Using the manager after dispose should re-initialize
+      // Using the manager after dispose should re-initialize and work.
+      await manager.putFile(
+        'https://example.com/reuse-after-dispose.bin',
+        [2],
+        fileExtension: 'bin',
+      );
       final cached = await manager.getFileFromCache(
         'https://example.com/reuse-after-dispose.bin',
       );
