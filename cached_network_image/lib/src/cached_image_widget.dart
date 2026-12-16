@@ -1,7 +1,6 @@
 import 'dart:typed_data';
 
 import 'package:cached_image/cached_image.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/widgets.dart';
 import 'package:octo_image/octo_image.dart';
 

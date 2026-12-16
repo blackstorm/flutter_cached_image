@@ -7,7 +7,7 @@ import 'package:cached_image_platform_interface/cached_image_platform_interface.
     as platform
     show ImageLoader;
 import 'package:cached_image_platform_interface/cached_image_platform_interface.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/painting.dart';
 
 /// ImageLoader class to load images on IO platforms.
 class ImageLoader implements platform.ImageLoader {

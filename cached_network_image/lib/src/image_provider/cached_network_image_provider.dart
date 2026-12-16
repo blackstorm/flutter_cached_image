@@ -6,7 +6,7 @@ import 'package:cached_image_platform_interface/cached_image_platform_interface.
     show ErrorListener, ImageRenderMethodForWeb;
 import '_image_loader.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/painting.dart';
 
 /// IO implementation of the CachedNetworkImageProvider; the ImageProvider to
 /// load network images using a cache.
